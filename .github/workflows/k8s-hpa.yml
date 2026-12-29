@@ -1,0 +1,509 @@
+name: Kubernetes HPA Lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Prepare self-contained project
+        shell: bash
+        run: |
+          mkdir -p lab/evidence
+          cd lab
+          cat > app.py <<'END_app_py'
+          # HTTP-застосунок для дослідження масштабування за CPU.
+          import hashlib
+          import json
+          import os
+          import time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from urllib.parse import urlparse, parse_qs
+          
+          NAME = "Липівський Р.В."
+          MAX_ROUNDS = 2_000_000
+          
+          def hash_name(rounds):
+              # Перший хеш — від ПІБ; наступні — від попереднього бінарного хешу.
+              value = NAME.encode("utf-8")
+              for _ in range(rounds):
+                  value = hashlib.sha256(value).digest()
+              return value.hex()
+          
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  parsed = urlparse(self.path)
+                  if parsed.path == "/healthz":
+                      self.respond(200, {"status": "ok"})
+                      return
+                  if parsed.path != "/hash":
+                      self.respond(404, {"error": "unknown endpoint"})
+                      return
+                  try:
+                      rounds = int(parse_qs(parsed.query).get("rounds", ["50"])[0])
+                      if not 1 <= rounds <= MAX_ROUNDS:
+                          raise ValueError()
+                  except ValueError:
+                      self.respond(400, {"error": "rounds must be between 1 and 2000000"})
+                      return
+          
+                  start, cpu_start = time.perf_counter(), time.thread_time()
+                  result = hash_name(rounds)
+                  cpu_s = time.thread_time() - cpu_start
+                  self.respond(200, {"hash": result, "rounds": rounds,
+                                     "elapsed_ms": round((time.perf_counter()-start)*1000, 3),
+                                     "cpu_s": cpu_s, "pod": os.getenv("HOSTNAME", "local")})
+          
+              def respond(self, status, data):
+                  body = json.dumps(data).encode("utf-8")
+                  self.send_response(status)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+          
+              def log_message(self, *args):
+                  pass  # Уникаємо надмірного запису логів під час навантаження.
+          
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+          END_app_py
+          cat > Dockerfile <<'END_Dockerfile'
+          FROM python:3.12-slim
+          WORKDIR /app
+          COPY app.py load.py ./
+          USER 10001
+          EXPOSE 8080
+          CMD ["python", "-u", "/app/app.py"]
+          END_Dockerfile
+          cat > k8s.yaml <<'END_k8s_yaml'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: hash-app
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: hash-app
+            template:
+              metadata:
+                labels:
+                  app: hash-app
+              spec:
+                containers:
+                - name: hash-app
+                  image: hash-app:lab
+                  imagePullPolicy: Never
+                  ports:
+                  - containerPort: 8080
+                  resources:
+                    requests:
+                      cpu: 250m
+                      memory: 64Mi
+                    limits:
+                      cpu: 500m
+                      memory: 128Mi
+                  readinessProbe:
+                    httpGet:
+                      path: /healthz
+                      port: 8080
+                    periodSeconds: 5
+                    timeoutSeconds: 3
+                  livenessProbe:
+                    httpGet:
+                      path: /healthz
+                      port: 8080
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                    failureThreshold: 5
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: hash-app
+          spec:
+            selector:
+              app: hash-app
+            ports:
+            - port: 8080
+              targetPort: 8080
+            type: ClusterIP
+          ---
+          apiVersion: autoscaling/v2
+          kind: HorizontalPodAutoscaler
+          metadata:
+            name: hash-app
+          spec:
+            scaleTargetRef:
+              apiVersion: apps/v1
+              kind: Deployment
+              name: hash-app
+            minReplicas: 1
+            maxReplicas: 6
+            metrics:
+            - type: Resource
+              resource:
+                name: cpu
+                target:
+                  type: Utilization
+                  averageUtilization: 70
+            behavior:
+              scaleDown:
+                stabilizationWindowSeconds: 60
+          END_k8s_yaml
+          cat > job.yaml <<'END_job_yaml'
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: hash-load
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: 900
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                - name: load
+                  image: hash-app:lab
+                  imagePullPolicy: Never
+                  command: ["python", "-u", "/app/load.py"]
+                  resources:
+                    requests:
+                      cpu: 100m
+                      memory: 32Mi
+                    limits:
+                      cpu: 500m
+                      memory: 128Mi
+          END_job_yaml
+          cat > load.py <<'END_load_py'
+          # 10 паралельних клієнтів; калібрування інтервалу за реальною CPU-вартістю.
+          import json
+          import os
+          import statistics
+          import threading
+          import time
+          from urllib.request import urlopen
+          from urllib.error import HTTPError
+          
+          URL = os.getenv("URL", "http://hash-app:8080")
+          ROUNDS = int(os.getenv("ROUNDS", "250000"))
+          CLIENTS = 10
+          WARMUP = int(os.getenv("WARMUP", "180"))
+          DURATION = int(os.getenv("DURATION", "300"))
+          TARGET_CPU = float(os.getenv("TARGET_CPU", "0.79"))
+          
+          def request(rounds):
+              # Нові HTTP-з'єднання дозволяють Service розподіляти запити між Pod-ами.
+              with urlopen(f"{URL}/hash?rounds={rounds}", timeout=30) as response:
+                  return json.load(response)
+          
+          cpu = statistics.median(request(ROUNDS)["cpu_s"] for _ in range(5))
+          interval = max(0.02, CLIENTS * cpu / TARGET_CPU)
+          print("CALIBRATION " + json.dumps({"rounds": ROUNDS, "cpu_s": cpu,
+                "target_total_cpu": TARGET_CPU, "client_interval_s": interval,
+                "target_rps": CLIENTS/interval}), flush=True)
+          
+          start = time.monotonic() + 1
+          measure_start = start + WARMUP
+          end = measure_start + DURATION
+          epoch_start = time.time() + 1
+          print("MEASUREMENT_WINDOW " + json.dumps({"start_epoch": epoch_start+WARMUP,
+                "end_epoch": epoch_start+WARMUP+DURATION, "clients": CLIENTS,
+                "duration_s": DURATION, "warmup_s": WARMUP}), flush=True)
+          
+          results = [[] for _ in range(CLIENTS)]
+          def client(i):
+              # Розподіляємо моменти початку запитів рівномірно між клієнтами.
+              deadline = start + interval*i/CLIENTS
+              while deadline < end:
+                  time.sleep(max(0, deadline-time.monotonic()))
+                  begin = time.monotonic()
+                  if begin >= end:
+                      break
+                  status, pod = "error", None
+                  try:
+                      data = request(ROUNDS)
+                      status, pod = "200", data.get("pod")
+                  except HTTPError as exc:
+                      status = str(exc.code)
+                  except Exception:
+                      status = "connection_error"
+                  if begin >= measure_start:
+                      results[i].append((status, time.monotonic()-begin, pod))
+                  deadline = max(deadline+interval, time.monotonic())
+          
+          threads = [threading.Thread(target=client, args=(i,)) for i in range(CLIENTS)]
+          for thread in threads: thread.start()
+          for thread in threads: thread.join()
+          rows = [r for group in results for r in group]
+          codes = {code: sum(r[0] == code for r in rows) for code in sorted({r[0] for r in rows})}
+          latencies = sorted(r[1] for r in rows if r[0] == "200")
+          summary = {"clients": CLIENTS, "duration_s": DURATION, "requests": len(rows),
+                     "status_counts": codes, "errors_5xx": sum(v for k,v in codes.items() if k.startswith("5")),
+                     "other_errors": sum(v for k,v in codes.items() if k != "200" and not k.startswith("5")),
+                     "observed_pods": sorted({r[2] for r in rows if r[2]}),
+                     "p95_ms": round(latencies[min(len(latencies)-1, int(.95*len(latencies)))]*1000, 2) if latencies else None}
+          print("RESULT " + json.dumps(summary), flush=True)
+          END_load_py
+          cat > monitor.py <<'END_monitor_py'
+          # Знімаємо справжні метрики HPA, CPU/пам'яті й READY/restarts кожні 10 секунд.
+          import json, pathlib, subprocess, time, datetime
+          out = pathlib.Path("evidence")
+          out.mkdir(exist_ok=True)
+          def run(*args):
+              p = subprocess.run(["kubectl", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              return p.stdout
+          while True:
+              epoch = time.time()
+              hpa = run("get", "hpa", "hash-app")
+              top = run("top", "pods", "-l", "app=hash-app")
+              pods = run("get", "pods", "-l", "app=hash-app", "-o", "json")
+              try:
+                  items = json.loads(pods)["items"]
+              except (ValueError, KeyError):
+                  items = []
+              info = {
+                  "epoch": epoch, "utc": datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).isoformat(),
+                  "ready": sum(any(c["type"] == "Ready" and c["status"] == "True" for c in x.get("status",{}).get("conditions",[])) and not x["metadata"].get("deletionTimestamp") for x in items),
+                  "restarts": {x["metadata"]["name"]: sum(c.get("restartCount",0) for c in x.get("status",{}).get("containerStatuses",[])) for x in items},
+                  "hpa": hpa, "top": top,
+              }
+              with (out/"samples.jsonl").open("a") as f: f.write(json.dumps(info)+"\n")
+              with (out/"kubectl.log").open("a") as f:
+                  f.write(f"\n=== {info['utc']} ===\nReady: {info['ready']}\nRestarts: {info['restarts']}\n$ kubectl get hpa hash-app\n{hpa}$ kubectl top pods -l app=hash-app\n{top}")
+              time.sleep(10)
+          END_monitor_py
+          cat > report.py <<'END_report_py'
+          """Build a DOCX using only measured evidence; missing evidence is marked explicitly."""
+          import sys, json, pathlib, re, math
+          from datetime import datetime, timezone
+          from docx import Document
+          from docx.shared import Inches, Pt, RGBColor
+          from docx.enum.text import WD_ALIGN_PARAGRAPH
+          from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
+          from docx.oxml import OxmlElement
+          from docx.oxml.ns import qn
+          
+          ROOT = pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else pathlib.Path("evidence")
+          OUT = pathlib.Path(sys.argv[2]) if len(sys.argv)>2 else pathlib.Path("Звіт_Липівський_КН-45.docx")
+          def read(p): return p.read_text(encoding="utf-8") if p.exists() else ""
+          def markers(p):
+              out={}
+              for line in read(p).splitlines():
+                  key, _, value = line.partition(" ")
+                  if key in ("CALIBRATION","MEASUREMENT_WINDOW","RESULT"):
+                      try: out[key]=json.loads(value)
+                      except ValueError: pass
+              return out
+          data=markers(ROOT/"load.log")
+          local=markers(pathlib.Path(__file__).parent/"local_test.log")
+          window=data.get("MEASUREMENT_WINDOW",{})
+          result=data.get("RESULT",{})
+          cal=data.get("CALIBRATION",{})
+          raw=[]
+          for line in read(ROOT/"samples.jsonl").splitlines():
+              try: raw.append(json.loads(line))
+              except ValueError: pass
+          samples=[s for s in raw if window and window["start_epoch"] <= s["epoch"] <= window["end_epoch"]]
+          counts=[s["ready"] for s in samples]
+          valid_cpu=[s for s in samples if re.search(r"\d+%\s*/\s*70%",s["hpa"]) and re.search(r"\d+m\s+\d+Mi",s["top"])]
+          restarts=max((max(s.get("restarts",{}).values(),default=0) for s in raw),default=0)
+          has_data=bool(result and samples)
+          coverage=(samples[-1]["epoch"]-samples[0]["epoch"]) if len(samples)>1 else 0
+          ready_ok=bool(counts and 4<=min(counts)<=max(counts)<=6)
+          ok=bool(has_data and result["clients"]==10 and result["duration_s"]==300 and result["requests"]>0 and not result["errors_5xx"] and not result["other_errors"] and restarts==0 and ready_ok and coverage>=270 and len(valid_cpu)>=max(1,len(samples)*0.8))
+          T="Липівський Р.В.    Група КН-45"
+          d=Document()
+          sec=d.sections[0]
+          sec.page_width=Inches(8.5); sec.page_height=Inches(11)
+          sec.top_margin=sec.bottom_margin=sec.left_margin=sec.right_margin=Inches(1)
+          for sty in ("Normal","Title","Heading 1","Heading 2","Caption"):
+              s=d.styles[sty];s.font.name="Times New Roman";s.font.color.rgb=RGBColor(0,0,0)
+              s.font.size=Pt(12 if sty=="Normal" else 18 if sty=="Title" else 15 if sty=="Heading 1" else 13 if sty=="Heading 2" else 10)
+              s.paragraph_format.space_after=Pt(6)
+              s.paragraph_format.line_spacing=1.1
+          for bo in d.styles["Title"].element.xpath("./w:pPr/w:pBdr/w:bottom"): bo.set(qn("w:val"),"nil")
+          footer=sec.footer.paragraphs[0];footer.alignment=WD_ALIGN_PARAGRAPH.CENTER
+          f=OxmlElement("w:fldSimple");f.set(qn("w:instr"),"PAGE");footer._p.append(f)
+          def p(t=""): return d.add_paragraph(t)
+          def h(t): return d.add_heading(t,level=1)
+          def code(t, size=10):
+              q=d.add_paragraph()
+              q.paragraph_format.line_spacing=1
+              q.paragraph_format.space_after=Pt(8)
+              r=q.add_run(t.strip()); r.font.name="Courier New";r.font.size=Pt(size)
+              return q
+          def table(rows):
+              tb=d.add_table(rows=0,cols=len(rows[0]));tb.style="Table Grid";tb.alignment=WD_TABLE_ALIGNMENT.CENTER
+              for i,row in enumerate(rows):
+                  cs=tb.add_row().cells
+                  for j,txt in enumerate(row):
+                      cs[j].text=str(txt)
+                      cs[j].vertical_alignment=WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                      for q in cs[j].paragraphs:
+                          q.paragraph_format.space_after=Pt(3)
+                          q.paragraph_format.space_before=Pt(3)
+                          for r in q.runs:r.font.size=Pt(11);r.font.name="Times New Roman";r.bold=(i==0)
+                      if i==0:
+                          sh=OxmlElement("w:shd");sh.set(qn("w:fill"),"E6EAF0");cs[j]._tc.get_or_add_tcPr().append(sh)
+              return tb
+          
+          d.add_heading("Масштабування CPU-bound HTTP-застосунку",0)
+          p(T)
+          p("Практична робота: інтенсивне хешування SHA-256 у Kubernetes")
+          p("Статус: " + ("Критерії підтверджені вимірюванням." if ok else "Експеримент проведено; не всі критерії підтверджено." if has_data else "Підготовлено проєкт; кластерні вимірювання ще не виконано."))
+          h("1. Алгоритм і призначення")
+          p("HTTP-сервер на Python має ендпоінт /hash?rounds=50. Вхідні дані — рядок «Липівський Р.В.» у кодуванні UTF-8. Перший SHA-256 обчислюється від рядка, а кожний наступний — від бінарного результату попередньої ітерації. Сервер повертає фінальний хеш у шістнадцятковому форматі, кількість ітерацій та час виконання.")
+          code('value = NAME.encode("utf-8")\nfor _ in range(rounds):\n    value = hashlib.sha256(value).digest()\nreturn value.hex()')
+          p("Задача є CPU-bound, оскільки кожна ітерація потребує процесорних обчислень, але зберігає лише 32-байтний результат. Обчислювальна складність — O(rounds), додаткова пам’ять — O(1). Для навантажувального тесту rounds збільшено до 250 000, щоб 50 швидких хешувань не приховували витрати CPU за мережевою затримкою.")
+          h("2. Налаштовані параметри")
+          table([["Параметр","Значення"],["CPU requests / limits","250m / 500m"],["Memory requests / limits","64Mi / 128Mi"],["Ціль HPA","70% від CPU requests (175m/Pod)"],["Межі реплік HPA","1–6"],["Навантаження","10 клієнтів, 300 с + 180 с розігріву"],["Хешувань на запит","250 000 (типово 50)"]])
+          p("За планової сумарної потреби 790m CPU очікувана кількість реплік: ceil(790 / 175) = 5. Це розрахункова ціль, а не показник вимірювання.")
+          d.add_page_break()
+          h("3. Конфігурація Kubernetes")
+          p("Deployment (фрагмент шаблону Pod із ресурсами):")
+          code('''spec:
+            replicas: 1
+            template:
+              spec:
+                containers:
+                - name: hash-app
+                  image: hash-app:lab
+                  imagePullPolicy: Never
+                  ports:
+                  - containerPort: 8080
+                  resources:
+                    requests:
+                      cpu: 250m
+                      memory: 64Mi
+                    limits:
+                      cpu: 500m
+                      memory: 128Mi''',10)
+          p("Service типу ClusterIP спрямовує запити з генератора навантаження на Pod-и з міткою app: hash-app через порт 8080. HPA (autoscaling/v2):")
+          code('''apiVersion: autoscaling/v2
+          kind: HorizontalPodAutoscaler
+          metadata:
+            name: hash-app
+          spec:
+            scaleTargetRef:
+              apiVersion: apps/v1
+              kind: Deployment
+              name: hash-app
+            minReplicas: 1
+            maxReplicas: 6
+            metrics:
+            - type: Resource
+              resource:
+                name: cpu
+                target:
+                  type: Utilization
+                  averageUtilization: 70
+            behavior:
+              scaleDown:
+                stabilizationWindowSeconds: 60''',10)
+          p("HPA отримує метрики через Metrics Server. Цільове завантаження визначається відносно requests, а не limits. Межі 1–6 не примушують підтримувати п'ять реплік.")
+          d.add_page_break()
+          h("4. Методика та результати перевірки")
+          p("Генератор запускає 10 паралельних клієнтів у Kubernetes Job. Перед тестом вимірюється CPU-час одного запиту, після чого інтервал між запитами розраховується для сумарної потреби 0,79 ядра. Розігрів триває 180 с, вимірювання — 300 с. Команди kubectl get hpa і kubectl top pods виконуються кожні 10 с.")
+          if has_data:
+              p("Фактичні результати п’ятихвилинного етапу:")
+              table([["Показник","Результат"],["Клієнти / тривалість",f"{result['clients']} / {result['duration_s']} с"],
+                     ["Запити / HTTP 200",f"{result['requests']} / {result['status_counts'].get('200',0)}"],
+                     ["Помилки 5xx / інші",f"{result['errors_5xx']} / {result['other_errors']}"],
+                     ["Ready Pod-и (min–max)",f"{min(counts)}–{max(counts)}"],
+                     ["Зразки метрик / покриття",f"{len(samples)} / {round(coverage)} с"],
+                     ["Макс. restartCount одного Pod-а",str(restarts)]])
+              if cal: p(f"Калібрування: CPU-час {cal['cpu_s']*1000:.2f} мс, інтервал одного клієнта {cal['client_interval_s']:.3f} с, цільовий потік {cal['target_rps']:.2f} запитів/с.")
+              s=(valid_cpu or samples)[len(valid_cpu or samples)//2]
+              p("Фактичний вивід команд (UTC: "+s["utc"][:19]+"):")
+              code("$ kubectl get hpa hash-app\n"+s["hpa"].strip()+"\n\n$ kubectl top pods -l app=hash-app\n"+s["top"].strip(),8.5)
+          else:
+              x=local.get("RESULT",{})
+              if x:
+                  p(f"Локально перевірено хешування для 1, 50 та 250 000 ітерацій і відповідь HTTP 400 для rounds=0. Короткий тест на одному HTTP-сервері: {x['clients']} клієнтів, {x['duration_s']} с, {x['requests']} запитів, HTTP 200 — {x['status_counts'].get('200',0)}, помилки 5xx — {x['errors_5xx']}. Це не Kubernetes-тест.")
+                  p("Еталонний результат для rounds=50:")
+                  code("34a9a49df193b9423fc35b9d839092d85bbbfee006d5a3b78d3f83f010aacdf0",9)
+              p("Команди для отримання обов'язкових доказів:")
+              code("kubectl get hpa hash-app\nkubectl top pods -l app=hash-app\nkubectl get pods -l app=hash-app")
+              p("Вивід команд відсутній: доступного кластера немає. П’ятихвилинний запуск, кількість Ready Pod-ів та перезапуски поки не підтверджені.")
+          h("5. Аналітичний висновок")
+          if has_data:
+              p(f"Під час п’ятихвилинного вимірювання HPA керував Deployment за CPU utilization, цільовий рівень якої становив 70%. За {len(samples)} зразками кількість готових Pod-ів становила від {min(counts)} до {max(counts)}, тому ціль 5 ± 1 {'дотримано у всіх зафіксованих зразках' if ready_ok else 'не дотримано у всіх зафіксованих зразках'}. Кількість помилок 5xx дорівнювала {result['errors_5xx']}, а максимальний зафіксований restartCount одного Pod-а — {restarts}. Стабілізаційне вікно 60 секунд обмежує часте зменшення кількості реплік. На відміну від задач із великими матрицями або обробкою зображень, послідовне SHA-256 хешування потребує мало пам’яті, тому визначальними є CPU requests, limits та частота запитів. {'За доступними даними критерії роботи підтверджені.' if ok else 'Для підтвердження всіх критеріїв потрібне додаткове калібрування або повніші метрики.'}")
+          else:
+              p("SHA-256 хешування є CPU-bound, тому масштабування налаштовано за використанням процесора. При зростанні навантаження HPA має збільшити кількість реплік з однієї до приблизно п’яти. Стабілізаційне вікно 60 секунд має зменшувати часті коливання кількості Pod-ів. Розрахункові ресурси залишають запас CPU й обмежують використання пам’яті, що важливо для надійної роботи контейнерів. На відміну від CPU-bound задач з великими масивами чи зображеннями, хешування використовує дуже мало оперативної пам’яті, тож головним є добір CPU та частоти запитів. Фактичну стабільність 4–6 Pod-ів, відсутність 5xx і перезапусків необхідно підтвердити вимірюванням у Kubernetes.")
+          p("Джерело методики HPA: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/")
+          d.save(OUT)
+          print(f"Report: {OUT}; verified criteria: {ok}")
+          END_report_py
+
+      - name: Create kind Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: hash-lab
+          node_image: kindest/node:v1.32.2
+
+      - name: Deploy Metrics Server and hash application
+        shell: bash
+        working-directory: lab
+        run: |
+          set -euo pipefail
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+          kubectl patch deployment metrics-server -n kube-system --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+          kubectl rollout status deployment/metrics-server -n kube-system --timeout=180s
+          docker build -t hash-app:lab .
+          kind load docker-image hash-app:lab --name hash-lab
+          kubectl apply -f k8s.yaml
+          kubectl rollout status deployment/hash-app --timeout=180s
+          for n in $(seq 1 30); do
+            if kubectl top nodes && kubectl top pods -l app=hash-app; then
+              break
+            fi
+            sleep 10
+          done
+          kubectl top pods -l app=hash-app
+          kubectl get hpa
+          kubectl get pods -l app=hash-app
+
+      - name: Test 10 clients (3 min warmup and 5 min measurement)
+        shell: bash
+        working-directory: lab
+        run: |
+          set -euo pipefail
+          python3 -u monitor.py &
+          MONITOR_PID=$!
+          collect() {
+            kill "$MONITOR_PID" 2>/dev/null || true
+            wait "$MONITOR_PID" 2>/dev/null || true
+            kubectl logs job/hash-load > evidence/load.log 2>&1 || true
+            kubectl describe hpa hash-app > evidence/hpa-describe.log 2>&1 || true
+            kubectl get pods -l app=hash-app -o wide > evidence/pods-final.log 2>&1 || true
+            kubectl get events --sort-by=.lastTimestamp > evidence/events.log 2>&1 || true
+          }
+          trap collect EXIT
+          kubectl apply -f job.yaml
+          kubectl wait --for=condition=complete job/hash-load --timeout=900s
+          kubectl logs job/hash-load
+
+      - name: Generate DOCX report from observed metrics
+        if: always()
+        shell: bash
+        working-directory: lab
+        run: |
+          python3 -m venv .report-venv
+          .report-venv/bin/pip install --disable-pip-version-check python-docx==1.2.0
+          .report-venv/bin/python report.py evidence evidence/Звіт_Липівський_КН-45.docx
+          cp app.py Dockerfile k8s.yaml job.yaml load.py monitor.py evidence/
+
+      - name: Upload report and actual measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubernetes-hpa-report
+          path: lab/evidence/
+          if-no-files-found: warn
