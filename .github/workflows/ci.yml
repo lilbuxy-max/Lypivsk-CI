@@ -1,0 +1,9 @@
+
+{
+  "name": "lypivskyi-ci",
+  "version": "1.0.0",
+  "description": "GitHub Actions CI project",
+  "scripts": {
+    "test": "echo \"Running tests...\""
+  }
+}
